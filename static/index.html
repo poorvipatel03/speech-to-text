@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bol — Speech to Text</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:wght@600&family=Hind:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#eef2f0;--ink:#16302b;--mute:#5b706b;--card:#fff;--line:#d3ddd9;--accent:#0f766e;--rec:#c2410c}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1a18;--ink:#e3eeea;--mute:#8fa8a1;--card:#162623;--line:#27403b;--accent:#2dd4bf;--rec:#fb923c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Hind,system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:32px 20px 64px}
+h1{font:600 2.4rem Fraunces,serif;margin:0 0 4px}
+.sub{color:var(--mute);margin:0 0 24px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px}
+.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+select,button,input,textarea{font:inherit;color:inherit}
+select,input,textarea{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+button{cursor:pointer;border:1px solid var(--line);background:transparent;border-radius:6px;padding:8px 14px}
+button:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#rec{background:var(--accent);color:var(--bg);border-color:var(--accent);font-weight:500;padding:10px 22px}
+#rec.on{background:var(--rec);border-color:var(--rec);color:#fff}
+#live{min-height:120px;margin-top:16px;font-size:1.35rem;line-height:1.6;white-space:pre-wrap}
+#live.empty{color:var(--mute);font-size:1rem}
+#status{color:var(--mute);font-size:.9rem}
+h2{font:600 1.3rem Fraunces,serif;margin:32px 0 12px}
+.item{padding:14px 0;border-top:1px solid var(--line)}
+.item:first-child{border-top:0}
+.meta{color:var(--mute);font-size:.85rem;margin-bottom:4px}
+.item p{margin:0 0 8px;white-space:pre-wrap}
+.item textarea{width:100%;min-height:70px;margin-bottom:8px}
+.item button{padding:4px 10px;font-size:.9rem}
+.del{color:var(--rec)}
+.empty-h{color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Bol</h1>
+  <p class="sub">Speak in Hindi, English, or a mix of both. Your words appear as you talk.</p>
+
+  <section class="panel">
+    <div class="row">
+      <button id="rec">Start speaking</button>
+      <label>Language <select id="lang"><option value="auto">Auto-detect</option><option value="hi">Hindi</option><option value="en">English</option></select></label>
+      <label>Hindi script <select id="script"><option value="native">देवनागरी</option><option value="roman">Roman (Hinglish)</option></select></label>
+      <span id="status" role="status"></span>
+    </div>
+    <div id="live" class="empty" aria-live="polite">Your transcript will show up here.</div>
+  </section>
+
+  <h2>History</h2>
+  <section class="panel" id="history"></section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let ws, ctx, stream, proc, running = false;
+
+// ---------- Live transcription ----------
+async function start() {
+  try { stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true}}); }
+  catch { $('status').textContent = 'Microphone blocked. Allow access in your browser and try again.'; return; }
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/transcribe`);
+  ws.onopen = () => ws.send(JSON.stringify({type: 'start', language: $('lang').value, script: $('script').value}));
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'partial' && m.text) setLive(m.text);
+    if (m.type === 'final') {
+      setLive(m.text || 'No speech detected. Try again closer to the mic.', !m.text);
+      $('status').textContent = m.saved ? 'Saved to history.' : '';
+      ws.close(); loadHistory();
+    }
+  };
+
+  ctx = new AudioContext({sampleRate: 16000});
+  const src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(4096, 1, 1);
+  proc.onaudioprocess = e => {
+    if (ws.readyState !== 1) return;
+    const f = e.inputBuffer.getChannelData(0), i16 = new Int16Array(f.length);
+    for (let i = 0; i < f.length; i++) i16[i] = Math.max(-1, Math.min(1, f[i])) * 32767;
+    ws.send(i16.buffer);
+  };
+  src.connect(proc); proc.connect(ctx.destination);
+  running = true; $('rec').textContent = 'Stop and save'; $('rec').classList.add('on');
+  $('status').textContent = 'Listening…'; setLive('', true);
+}
+
+function stop() {
+  running = false;
+  proc.disconnect(); ctx.close(); stream.getTracks().forEach(t => t.stop());
+  ws.send(JSON.stringify({type: 'stop'}));
+  $('rec').textContent = 'Start speaking'; $('rec').classList.remove('on');
+  $('status').textContent = 'Finalizing…';
+}
+
+function setLive(t, empty) {
+  const el = $('live'); el.textContent = t || 'Your transcript will show up here.';
+  el.classList.toggle('empty', !t || !!empty);
+}
+$('rec').onclick = () => running ? stop() : start();
+
+// ---------- History CRUD ----------
+const api = '/api/transcriptions';
+async function loadHistory() {
+  const rows = await (await fetch(api)).json();
+  const box = $('history'); box.innerHTML = '';
+  if (!rows.length) { box.innerHTML = '<span class="empty-h">Nothing saved yet. Record something above.</span>'; return; }
+  rows.forEach(r => box.appendChild(renderItem(r)));
+}
+
+function renderItem(r) {
+  const d = document.createElement('div'); d.className = 'item';
+  const when = new Date(r.created_at).toLocaleString();
+  d.innerHTML = `<div class="meta"></div><p></p><div class="row"><button class="edit">Edit</button><button class="del">Delete</button></div>`;
+  d.querySelector('.meta').textContent = `${when} · ${r.language || '—'} · ${r.duration_sec}s`;
+  d.querySelector('p').textContent = r.text;
+  d.querySelector('.del').onclick = async () => {
+    if (!confirm('Delete this transcript?')) return;
+    await fetch(`${api}/${r.id}`, {method: 'DELETE'}); loadHistory();
+  };
+  d.querySelector('.edit').onclick = () => {
+    d.innerHTML = `<textarea></textarea><div class="row"><button class="save">Save changes</button><button class="cancel">Cancel</button></div>`;
+    const ta = d.querySelector('textarea'); ta.value = r.text; ta.focus();
+    d.querySelector('.cancel').onclick = loadHistory;
+    d.querySelector('.save').onclick = async () => {
+      await fetch(`${api}/${r.id}`, {method: 'PUT', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({text: ta.value})}); loadHistory();
+    };
+  };
+  return d;
+}
+
+// Manual create (CRUD "C")
+const add = document.createElement('div'); add.className = 'row'; add.style.marginTop = '12px';
+add.innerHTML = '<input id="manual" placeholder="Add a note manually" style="flex:1;min-width:200px"><button id="addBtn">Add note</button>';
+$('history').parentNode.appendChild(add);
+$('addBtn').onclick = async () => {
+  const t = $('manual').value.trim(); if (!t) return;
+  await fetch(api, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: t, language: 'manual'})});
+  $('manual').value = ''; loadHistory();
+};
+loadHistory();
+</script>
+</body>
+</html>
